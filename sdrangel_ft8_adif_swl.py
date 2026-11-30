@@ -29,12 +29,36 @@ def es_indicativo_valido(call):
     if not isinstance(call, str):
         return False
     c = limpiar_call(call)
-    # Descartar palabras reservadas y cualquier cuadrícula Maidenhead (ej. JN39, JO01)
-    if c in ("CQ", "DE", "QRZ", "RR73", "RRR", "73", "...", "TNX", "THANKS", "GL", "QSO", "WRONG", "INCORRECT"):
+    
+    palabras_reservadas = (
+        "CQ", "DE", "QRZ", "RR73", "RRR", "73", "...",
+        "TNX", "THANKS", "GL", "QSO", "WRONG", "INCORRECT"
+    )
+    if c in palabras_reservadas or es_grid_valido(c):
         return False
-    if es_grid_valido(c):
+
+    partes = c.split("/")
+    if len(partes) > 3:
         return False
-    return bool(re.match(r'^[A-Z0-9]{1,4}/?[A-Z0-9]{1,5}[0-9][A-Z0-9]{1,5}(/[A-Z0-9]+)?$', c))
+
+    if len(partes) >= 2:
+        sufijo = partes.copy().pop()
+        if re.match(r'^[A-Z]{2}[0-9]$', sufijo):
+            return False
+
+    patron_uit = re.compile(
+        r'^(?:[A-Z0-9]{1,4}/)?(?:[A-Z]{1,2}|[0-9][A-Z]|[A-Z][0-9])[0-9]{1,5}[A-Z]{1,5}(?:/[A-Z0-9]{1,4})?$'
+    )
+    if not patron_uit.match(c):
+        return False
+
+    base = partes.pop(0) if len(partes) >= 2 and len(partes.copy().pop(0)) <= 4 else c
+    if base.startswith("Q"):
+        return False
+    if base.startswith("X") and not re.match(r'^X[A-I]|X[T-X]', base):
+        return False
+
+    return True
 
 def es_reporte_qso(token):
     if not isinstance(token, str):
@@ -49,6 +73,7 @@ def procesar_log(args):
     mejores_recepciones = {}
     lineas_leidas = 0
     tramas_validas = 0
+    falsos_descartados = 0
 
     patron_linea = re.compile(
         r'^(\d{6})_(\d{6})\s+(\d+\.\d+)\s+(?:Rx|~)\s+([A-Z0-9]+)\s+([+-]?\d+)\s+[+-]?\d+\.\d+\s+\d+\s+(.+)$'
@@ -75,12 +100,14 @@ def procesar_log(args):
                     continue
 
                 mi_snr = int(snr_str)
+                if args.min_snr is not None and mi_snr < args.min_snr:
+                    continue
 
-                # Quitar marcadores finales de decodificación de WSJT-X ("? a1", "a9", "?")
+                es_apriori = bool(re.search(r'\s+(?:\?\s*)?a\d+\s*$|\s+\?\s*$', mensaje))
+
                 mensaje = re.sub(r'\s+(?:\?\s*)?a\d+\s*$', '', mensaje)
                 mensaje = re.sub(r'\s+\?\s*$', '', mensaje)
 
-                # Si es mensaje compuesto con ';', nos quedamos con la segunda parte (quien transmite)
                 if ";" in mensaje:
                     partes_compuestas = mensaje.split(";")
                     mensaje = partes_compuestas.pop().strip()
@@ -105,7 +132,6 @@ def procesar_log(args):
                             if es_grid_valido(posible_grid):
                                 grid_emisor = posible_grid
                     elif tokens:
-                        # Caso CQ dirigido (CQ DX, CQ EU, CQ NA, CQ POTA...) + INDICATIVO + GRID
                         tercero = tokens.pop(0)
                         if es_indicativo_valido(tercero):
                             emisor = limpiar_call(tercero)
@@ -127,6 +153,11 @@ def procesar_log(args):
                                 qso_snr = tercero
 
                 if not emisor:
+                    falsos_descartados += 1
+                    continue
+
+                if es_apriori and mi_snr <= -22 and not grid_emisor:
+                    falsos_descartados += 1
                     continue
 
                 clave = (fecha_adif, banda, emisor)
@@ -202,20 +233,18 @@ def procesar_log(args):
             campos.append(etiqueta_adif("COMMENT", comentario))
             out.write("".join(campos) + "<EOR>\n")
 
-    print(f"Líneas leídas: {lineas_leidas} | Tramas válidas detectadas: {tramas_validas}")
+    print(f"Líneas leídas: {lineas_leidas} | Tramas válidas: {tramas_validas} | Falsos positivos filtrados: {falsos_descartados}")
     print(f"¡Listo! Se han exportado {len(registros_ordenados)} recepciones limpias a '{args.output}'.")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Convierte ALL.TXT de WSJT-X a ADIF limpio para eQSL SWL.")
-    
     parser.add_argument("-i", "--input", required=True, help="Ruta del archivo ALL.TXT de entrada")
     parser.add_argument("-c", "--call", required=True, help="Tu indicativo SWL (ej. EA40365FD)")
     parser.add_argument("-g", "--grid", required=True, help="Tu cuadrícula Maidenhead (ej. IN80EK)")
-    
     parser.add_argument("-o", "--output", default="SWL_eQSL.adi", help="Ruta del archivo ADIF de salida")
-    parser.add_argument("-d", "--date", default=None, help="Filtrar por fecha exacta YYYYMMDD (ej. 20261127)")
+    parser.add_argument("-d", "--date", default=None, help="Filtrar por fecha exacta YYYYMMDD (ej. 20261130)")
+    parser.add_argument("--min-snr", type=int, default=None, help="SNR mínimo en dB para exportar (ej. -22)")
     parser.add_argument("--city", default="Madrid", help="Ciudad o ubicación para el comentario")
-    parser.add_argument("--rig", default="RTL-SDR v4 & 12.5m Long Wire + Balun", help="Descripción de equipo y antena")
-
+    parser.add_argument("--rig", default="(tr)uSDX & 12.5m Long Wire + Balun", help="Descripción de equipo y antena")
     args = parser.parse_args()
-    procesar_log(args)
+procesar_log(args)
